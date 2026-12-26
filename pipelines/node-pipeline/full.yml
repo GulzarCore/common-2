@@ -1,0 +1,12 @@
+# Complete Node.js pipeline: test -> build/scan/transfer/push -> deploy.
+# Nested local includes resolve relative to this central template repository.
+
+stages:
+  - test
+  - build
+  - deploy
+
+include:
+  - local: '/test.yml'
+  - local: '/build.yml'
+  - local: '/deploy.yml'

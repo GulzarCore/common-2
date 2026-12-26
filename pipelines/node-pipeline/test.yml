@@ -1,0 +1,48 @@
+# Reusable Node.js test pipeline.
+# Override NODE_VERSION, TEST_WORKING_DIR, TEST_INSTALL_COMMAND, TEST_COMMAND.
+
+stages:
+  - test
+  - build
+  - deploy
+
+node_tests:
+  stage: test
+  image: "node:${NODE_VERSION}-alpine"
+  variables:
+    NODE_VERSION: "22"
+  cache:
+    key:
+      files:
+        - package-lock.json
+    paths:
+      - .npm/
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+    - when: never
+  script:
+    - |
+      set -eu
+      TEST_DIR="${TEST_WORKING_DIR:-.}"
+      cd "$TEST_DIR"
+
+      if [ ! -f package.json ]; then
+        echo "ERROR: package.json not found in TEST_WORKING_DIR=$TEST_DIR"
+        exit 1
+      fi
+
+      if [ -n "${TEST_INSTALL_COMMAND:-}" ]; then
+        sh -lc "$TEST_INSTALL_COMMAND"
+      elif [ -f package-lock.json ]; then
+        npm ci --cache "$CI_PROJECT_DIR/.npm" --prefer-offline
+      else
+        echo "WARNING: package-lock.json not found; using npm install."
+        npm install --cache "$CI_PROJECT_DIR/.npm" --prefer-offline
+      fi
+
+      if [ -n "${TEST_COMMAND:-}" ]; then
+        sh -lc "$TEST_COMMAND"
+      else
+        npm run test --if-present
+      fi
