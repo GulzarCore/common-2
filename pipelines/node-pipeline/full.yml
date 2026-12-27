@@ -7,6 +7,6 @@ stages:
   - deploy
 
 include:
-  - local: '/test.yml'
-  - local: '/build.yml'
-  - local: '/deploy.yml'
+  - local: '/pipelines/node-pipeline/test.yml'
+  - local: '/pipelines/node-pipeline/build.yml'
+  - local: '/pipelines/node-pipeline/deploy.yml'
