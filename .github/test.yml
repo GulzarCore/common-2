@@ -1,0 +1,49 @@
+name: Node pipeline - test
+
+on:
+  workflow_call:
+  # The full workflow calls this reusable workflow for push and pull-request runs.
+
+jobs:
+  node-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      NODE_VERSION: ${{ vars.NODE_VERSION || '22' }}
+      TEST_WORKING_DIR: ${{ vars.TEST_WORKING_DIR }}
+      TEST_INSTALL_COMMAND: ${{ vars.TEST_INSTALL_COMMAND }}
+      TEST_COMMAND: ${{ vars.TEST_COMMAND }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ vars.NODE_VERSION || '22' }}
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
+      - name: Install dependencies and run tests
+        shell: bash
+        run: |
+          set -eu
+          TEST_DIR="${TEST_WORKING_DIR:-.}"
+          cd "$TEST_DIR"
+
+          if [ ! -f package.json ]; then
+            echo "ERROR: package.json not found in TEST_WORKING_DIR=$TEST_DIR"
+            exit 1
+          fi
+
+          if [ -n "${TEST_INSTALL_COMMAND:-}" ]; then
+            sh -lc "$TEST_INSTALL_COMMAND"
+          elif [ -f package-lock.json ]; then
+            npm ci --prefer-offline
+          else
+            echo "WARNING: package-lock.json not found; using npm install."
+            npm install --prefer-offline
+          fi
+
+          if [ -n "${TEST_COMMAND:-}" ]; then
+            sh -lc "$TEST_COMMAND"
+          else
+            npm run test --if-present
+          fi
