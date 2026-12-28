@@ -1,218 +1,379 @@
+
 name: Node pipeline - build
 
 on:
   workflow_call:
+    inputs:
+      APP_NAME:
+        type: string
+        required: true
+
+      COMPONENTS:
+        type: string
+        required: true
+        description: "Comma-separated component names"
+
+      COMPONENT_CONFIG:
+        type: string
+        required: true
+        description: "JSON configuration for all components"
+
+      DOCKERHUB_NAMESPACE:
+        type: string
+        required: true
+
+      DEPLOY_PORT_BASE:
+        type: string
+        required: true
+
+      IMAGE_NAME_PREFIX:
+        type: string
+        required: false
+        default: ""
+
+      PROD_DEPLOY_PATH:
+        type: string
+        required: false
+        default: "/opt/deployments"
+
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: true
+      DOCKERHUB_WRITE_TOKEN:
+        required: true
+      PROD_HOST:
+        required: true
+      PROD_USER:
+        required: true
+      PROD_SSH_PRIVATE_KEY:
+        required: true
+      PROD_KNOWN_HOSTS:
+        required: true
 
 jobs:
   build-images:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+
     runs-on: ubuntu-latest
+
     permissions:
       contents: read
+
     env:
-      COMPONENTS: ${{ vars.COMPONENTS }}
-      APP_NAME: ${{ vars.APP_NAME }}
+      APP_NAME: ${{ inputs.APP_NAME }}
+      COMPONENTS: ${{ inputs.COMPONENTS }}
+      COMPONENT_CONFIG: ${{ inputs.COMPONENT_CONFIG }}
+
+      DOCKERHUB_NAMESPACE: ${{ inputs.DOCKERHUB_NAMESPACE }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_WRITE_TOKEN: ${{ secrets.DOCKERHUB_WRITE_TOKEN }}
-      DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
-      PROD_HOST: ${{ vars.PROD_HOST }}
-      PROD_USER: ${{ vars.PROD_USER }}
+
+      PROD_HOST: ${{ secrets.PROD_HOST }}
+      PROD_USER: ${{ secrets.PROD_USER }}
       PROD_SSH_PRIVATE_KEY_CONTENT: ${{ secrets.PROD_SSH_PRIVATE_KEY }}
       PROD_KNOWN_HOSTS_CONTENT: ${{ secrets.PROD_KNOWN_HOSTS }}
-      DEPLOY_PORT_BASE: ${{ vars.DEPLOY_PORT_BASE }}
-      IMAGE_NAME_PREFIX: ${{ vars.IMAGE_NAME_PREFIX }}
-      PROD_DEPLOY_PATH: ${{ vars.PROD_DEPLOY_PATH }}
-      # Add one mapping per component used by COMPONENTS.
-      API_CONTEXT: ${{ vars.API_CONTEXT }}
-      API_DOCKERFILE: ${{ vars.API_DOCKERFILE }}
-      API_PORT: ${{ vars.API_PORT }}
-      API_HEALTHCHECK_PATH: ${{ vars.API_HEALTHCHECK_PATH }}
-      API_DOMAIN: ${{ vars.API_DOMAIN }}
-      API_BUILD_ARGS: ${{ vars.API_BUILD_ARGS }}
-      API_ENV_FILE: ${{ vars.API_ENV_FILE }}
-      API_TLS_CERT: ${{ vars.API_TLS_CERT }}
-      API_TLS_KEY: ${{ vars.API_TLS_KEY }}
-      WORKER_CONTEXT: ${{ vars.WORKER_CONTEXT }}
-      WORKER_DOCKERFILE: ${{ vars.WORKER_DOCKERFILE }}
-      WORKER_PORT: ${{ vars.WORKER_PORT }}
-      WORKER_HEALTHCHECK_PATH: ${{ vars.WORKER_HEALTHCHECK_PATH }}
-      WORKER_DOMAIN: ${{ vars.WORKER_DOMAIN }}
-      WORKER_BUILD_ARGS: ${{ vars.WORKER_BUILD_ARGS }}
-      WORKER_ENV_FILE: ${{ vars.WORKER_ENV_FILE }}
-      WORKER_TLS_CERT: ${{ vars.WORKER_TLS_CERT }}
-      WORKER_TLS_KEY: ${{ vars.WORKER_TLS_KEY }}
+
+      DEPLOY_PORT_BASE: ${{ inputs.DEPLOY_PORT_BASE }}
+      IMAGE_NAME_PREFIX: ${{ inputs.IMAGE_NAME_PREFIX }}
+      PROD_DEPLOY_PATH: ${{ inputs.PROD_DEPLOY_PATH }}
+
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SEVERITY: "HIGH,CRITICAL"
+      TRIVY_SCANNERS: "vuln,misconfig,secret"
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+
       - name: Build, scan, transfer and push images
         shell: bash
         run: |
           set -Eeuo pipefail
-          REPO_SLUG="${GITHUB_REPOSITORY##*/}"
-          REPO_SLUG="$(printf '%s' "$REPO_SLUG" | tr '[:upper:]' '[:lower:]' | tr '_' '-')"
-          export PROD_SSH_PRIVATE_KEY="$RUNNER_TEMP/prod_ssh_key"
-          export PROD_KNOWN_HOSTS="$RUNNER_TEMP/prod_known_hosts"
-          printf '%s' "$PROD_SSH_PRIVATE_KEY_CONTENT" > "$PROD_SSH_PRIVATE_KEY"
-          printf '%s\n' "$PROD_KNOWN_HOSTS_CONTENT" > "$PROD_KNOWN_HOSTS"
-          chmod 600 "$PROD_SSH_PRIVATE_KEY" "$PROD_KNOWN_HOSTS"
 
-          : "${COMPONENTS:?Set COMPONENTS, for example: api,worker}"
+          : "${APP_NAME:?Set APP_NAME}"
+          : "${COMPONENTS:?Set COMPONENTS}"
+          : "${COMPONENT_CONFIG:?Set COMPONENT_CONFIG}"
           : "${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}"
           : "${DOCKERHUB_WRITE_TOKEN:?Set DOCKERHUB_WRITE_TOKEN}"
           : "${DOCKERHUB_NAMESPACE:?Set DOCKERHUB_NAMESPACE}"
           : "${PROD_HOST:?Set PROD_HOST}"
           : "${PROD_USER:?Set PROD_USER}"
-          : "${PROD_SSH_PRIVATE_KEY_CONTENT:?Set PROD_SSH_PRIVATE_KEY_CONTENT secret}"
-          : "${PROD_KNOWN_HOSTS_CONTENT:?Set PROD_KNOWN_HOSTS_CONTENT secret}"
-          : "${DEPLOY_PORT_BASE:?Set a unique DEPLOY_PORT_BASE for this application}"
+          : "${PROD_SSH_PRIVATE_KEY_CONTENT:?Set SSH private key}"
+          : "${PROD_KNOWN_HOSTS_CONTENT:?Set known hosts}"
+          : "${DEPLOY_PORT_BASE:?Set DEPLOY_PORT_BASE}"
+
+          REPO_SLUG="${GITHUB_REPOSITORY##*/}"
+          REPO_SLUG="$(printf '%s' "$REPO_SLUG" |
+            tr '[:upper:]' '[:lower:]' | tr '_' '-')"
 
           APP_NAME="${APP_NAME:-$REPO_SLUG}"
           IMAGE_NAME_PREFIX="${IMAGE_NAME_PREFIX:-$REPO_SLUG}"
           PROD_DEPLOY_PATH="${PROD_DEPLOY_PATH:-/opt/deployments}"
+
+          [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]] ||
+            { echo "Invalid APP_NAME"; exit 1; }
+
+          [[ "$DOCKERHUB_NAMESPACE" =~ ^[a-z0-9][a-z0-9._-]*$ ]] ||
+            { echo "Invalid Docker Hub namespace"; exit 1; }
+
+          [[ "$IMAGE_NAME_PREFIX" =~ ^[a-z0-9][a-z0-9._-]*$ ]] ||
+            { echo "Invalid IMAGE_NAME_PREFIX"; exit 1; }
+
+          [[ "$PROD_HOST" =~ ^[A-Za-z0-9.-]+$ ]] ||
+            { echo "Invalid PROD_HOST"; exit 1; }
+
+          [[ "$PROD_USER" =~ ^[A-Za-z0-9._-]+$ ]] ||
+            { echo "Invalid PROD_USER"; exit 1; }
+
+          [[ "$PROD_DEPLOY_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] ||
+            { echo "Invalid PROD_DEPLOY_PATH"; exit 1; }
+
+          [[ "$DEPLOY_PORT_BASE" =~ ^[0-9]+$ ]] ||
+            { echo "DEPLOY_PORT_BASE must be numeric"; exit 1; }
+
+          (( DEPLOY_PORT_BASE >= 1024 &&
+             DEPLOY_PORT_BASE <= 64000 &&
+             DEPLOY_PORT_BASE % 2 == 0 )) ||
+            { echo "DEPLOY_PORT_BASE must be even and between 1024 and 64000"; exit 1; }
+
+          # Validate component configuration.
+          echo "$COMPONENT_CONFIG" | jq -e '
+            type == "object" and length > 0
+          ' >/dev/null
+
           IMAGE_DIR="$GITHUB_WORKSPACE/.ci-images"
+          BIN_DIR="$GITHUB_WORKSPACE/.bin"
           MANIFEST="$GITHUB_WORKSPACE/deployment.manifest"
+
           REMOTE_DIR="$PROD_DEPLOY_PATH/incoming/$APP_NAME/$GITHUB_SHA"
 
-          [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "Invalid APP_NAME"; exit 1; }
-          [[ "$PROD_DEPLOY_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "Invalid PROD_DEPLOY_PATH"; exit 1; }
-          [[ "$PROD_HOST" =~ ^[A-Za-z0-9.-]+$ && "$PROD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid PROD_HOST or PROD_USER"; exit 1; }
-          [[ "$IMAGE_NAME_PREFIX" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "Invalid IMAGE_NAME_PREFIX"; exit 1; }
-          [[ "$DOCKERHUB_NAMESPACE" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "Invalid DOCKERHUB_NAMESPACE"; exit 1; }
-          [[ "$DEPLOY_PORT_BASE" =~ ^[0-9]+$ ]] || { echo "DEPLOY_PORT_BASE must be numeric"; exit 1; }
-          (( DEPLOY_PORT_BASE >= 1024 && DEPLOY_PORT_BASE <= 64000 && DEPLOY_PORT_BASE % 2 == 0 )) || {
-            echo "DEPLOY_PORT_BASE must be even and between 1024 and 64000"; exit 1;
-          }
-          [[ -f "$PROD_SSH_PRIVATE_KEY" ]] || { echo "PROD_SSH_PRIVATE_KEY must be a GitLab FILE variable"; exit 1; }
-          [[ -f "$PROD_KNOWN_HOSTS" ]] || { echo "PROD_KNOWN_HOSTS must be a GitLab FILE variable"; exit 1; }
+          mkdir -p "$IMAGE_DIR" "$BIN_DIR"
 
-          mkdir -p "$IMAGE_DIR" "$GITHUB_WORKSPACE/.bin"
-          chmod 600 "$PROD_SSH_PRIVATE_KEY"
-          SSH_OPTS=(-i "$PROD_SSH_PRIVATE_KEY"
-                    -o IdentitiesOnly=yes
-                    -o BatchMode=yes
-                    -o StrictHostKeyChecking=yes
-                    -o "UserKnownHostsFile=$PROD_KNOWN_HOSTS")
+          # Prepare SSH credentials.
+          PROD_SSH_PRIVATE_KEY="$RUNNER_TEMP/prod_ssh_key"
+          PROD_KNOWN_HOSTS="$RUNNER_TEMP/prod_known_hosts"
 
+          printf '%s' "$PROD_SSH_PRIVATE_KEY_CONTENT" > "$PROD_SSH_PRIVATE_KEY"
+          printf '%s\n' "$PROD_KNOWN_HOSTS_CONTENT" > "$PROD_KNOWN_HOSTS"
+
+          chmod 600 "$PROD_SSH_PRIVATE_KEY" "$PROD_KNOWN_HOSTS"
+
+          SSH_OPTS=(
+            -i "$PROD_SSH_PRIVATE_KEY"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PROD_KNOWN_HOSTS"
+          )
+
+          # Docker Hub login.
           docker info
+
           printf '%s' "$DOCKERHUB_WRITE_TOKEN" |
-            docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+            docker login \
+              --username "$DOCKERHUB_USERNAME" \
+              --password-stdin
 
           : > "$MANIFEST"
+
           IFS=',' read -r -a COMPONENT_ARRAY <<< "$COMPONENTS"
-          ((${#COMPONENT_ARRAY[@]} > 0)) || { echo "COMPONENTS is empty"; exit 1; }
+
+          ((${#COMPONENT_ARRAY[@]} > 0)) ||
+            { echo "COMPONENTS is empty"; exit 1; }
+
+          declare -A SEEN_COMPONENTS=()
+
+          component_index=0
 
           for raw_component in "${COMPONENT_ARRAY[@]}"; do
+
             component="$(printf '%s' "$raw_component" | xargs)"
-            [[ "$component" =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
-              echo "Invalid component name: $component"; exit 1;
-            }
 
-            env_prefix="$(printf '%s' "$component" | tr '[:lower:]-' '[:upper:]_')"
-            context_var="${env_prefix}_CONTEXT"
-            dockerfile_var="${env_prefix}_DOCKERFILE"
-            port_var="${env_prefix}_PORT"
-            health_var="${env_prefix}_HEALTHCHECK_PATH"
-            domain_var="${env_prefix}_DOMAIN"
-            args_var="${env_prefix}_BUILD_ARGS"
-            env_file_var="${env_prefix}_ENV_FILE"
-            tls_cert_var="${env_prefix}_TLS_CERT"
-            tls_key_var="${env_prefix}_TLS_KEY"
+            [[ "$component" =~ ^[a-z0-9][a-z0-9-]*$ ]] ||
+              { echo "Invalid component: $component"; exit 1; }
 
-            context="${!context_var:-.}"
-            dockerfile="${!dockerfile_var:-$context/Dockerfile}"
-            container_port="${!port_var:-}"
-            health_path="${!health_var:-/health}"
-            domain="${!domain_var:-}"
-            build_args_text="${!args_var:-}"
-            env_file="${!env_file_var:-}"
-            tls_cert="${!tls_cert_var:-}"
-            tls_key="${!tls_key_var:-}"
+            [[ -z "${SEEN_COMPONENTS[$component]+x}" ]] ||
+              { echo "Duplicate component: $component"; exit 1; }
 
-            [[ -d "$context" ]] || { echo "Missing build context: $context"; exit 1; }
-            [[ -f "$dockerfile" ]] || { echo "Missing Dockerfile: $dockerfile"; exit 1; }
-            [[ "$container_port" =~ ^[0-9]+$ ]] || {
-              echo "${port_var} must be a container port number"; exit 1;
-            }
-            (( container_port >= 1 && container_port <= 65535 )) || exit 1
-            [[ "$health_path" == /* ]] || { echo "${health_var} must start with /"; exit 1; }
-            health_path_re='^/[A-Za-z0-9._~/%?=&-]*$'
-            [[ "$health_path" =~ $health_path_re ]] || {
-              echo "Unsupported characters in ${health_var}"; exit 1;
-            }
-            [[ "$domain" =~ ^[A-Za-z0-9*.-]+$ ]] || {
-              echo "${domain_var} must contain a valid DNS name"; exit 1;
-            }
+            SEEN_COMPONENTS["$component"]=1
+
+            # Read this component's configuration from JSON.
+            config="$(jq -ce --arg name "$component" \
+              '.[$name] // error("Missing configuration for " + $name)' \
+              <<< "$COMPONENT_CONFIG")"
+
+            context="$(jq -r '.context // "."' <<< "$config")"
+
+            dockerfile="$(jq -r \
+              '.dockerfile // (.context + "/Dockerfile")' \
+              <<< "$config")"
+
+            container_port="$(jq -r '.port // empty' <<< "$config")"
+
+            health_path="$(jq -r \
+              '.healthcheck_path // "/health"' <<< "$config")"
+
+            domain="$(jq -r '.domain // empty' <<< "$config")"
+
+            env_file="$(jq -r '.env_file // empty' <<< "$config")"
+
+            tls_cert="$(jq -r '.tls_cert // empty' <<< "$config")"
+
+            tls_key="$(jq -r '.tls_key // empty' <<< "$config")"
+
+            [[ -d "$context" ]] ||
+              { echo "Missing build context: $context"; exit 1; }
+
+            [[ -f "$dockerfile" ]] ||
+              { echo "Missing Dockerfile: $dockerfile"; exit 1; }
+
+            [[ "$container_port" =~ ^[0-9]+$ ]] ||
+              { echo "Invalid port for $component"; exit 1; }
+
+            (( container_port >= 1 && container_port <= 65535 )) ||
+              { echo "Invalid container port"; exit 1; }
+
+            [[ "$health_path" =~ ^/[A-Za-z0-9._~/%?=&-]*$ ]] ||
+              { echo "Invalid health-check path"; exit 1; }
+
+            [[ "$domain" =~ ^[A-Za-z0-9*.-]+$ ]] ||
+              { echo "Invalid domain for $component"; exit 1; }
+
             if [[ -n "$env_file" ]]; then
-              [[ "$env_file" =~ ^/[A-Za-z0-9_./-]+$ ]] || {
-                echo "${env_file_var} must be an absolute production-server path"; exit 1;
-              }
+              [[ "$env_file" =~ ^/[A-Za-z0-9_./-]+$ ]] ||
+                { echo "Invalid runtime env file path"; exit 1; }
             fi
+
             if [[ -n "$tls_cert" || -n "$tls_key" ]]; then
-              [[ -n "$tls_cert" && -n "$tls_key" ]] || {
-                echo "Set both ${tls_cert_var} and ${tls_key_var}, or neither"; exit 1;
-              }
-              [[ "$tls_cert" =~ ^/[A-Za-z0-9_./-]+$ && "$tls_key" =~ ^/[A-Za-z0-9_./-]+$ ]] || {
-                echo "TLS certificate/key paths must be absolute paths without spaces"; exit 1;
-              }
+              [[ -n "$tls_cert" && -n "$tls_key" ]] ||
+                { echo "Set both TLS certificate and key"; exit 1; }
+
+              [[ "$tls_cert" =~ ^/[A-Za-z0-9_./-]+$ &&
+                 "$tls_key" =~ ^/[A-Za-z0-9_./-]+$ ]] ||
+                { echo "Invalid TLS paths"; exit 1; }
             fi
 
             image_ref="$DOCKERHUB_NAMESPACE/$IMAGE_NAME_PREFIX-$component:$GITHUB_SHA"
+
             archive="$IMAGE_DIR/$component.tar"
+
             build_args=()
 
-            while IFS= read -r arg || [[ -n "$arg" ]]; do
-              [[ -z "$arg" || "$arg" == \#* ]] && continue
-              [[ "$arg" == *=* ]] || { echo "Invalid build arg in ${args_var}: $arg"; exit 1; }
-              build_args+=(--build-arg "$arg")
-            done <<< "$build_args_text"
+            while IFS= read -r arg; do
+              [[ -z "$arg" ]] && continue
+              [[ "$arg" == *=* ]] ||
+                { echo "Invalid build argument: $arg"; exit 1; }
 
-            echo "Building $component -> $image_ref"
-            docker build --pull --file "$dockerfile" --tag "$image_ref" \
-              "${build_args[@]}" "$context"
+              build_args+=(--build-arg "$arg")
+
+            done < <(jq -r '.build_args[]? // empty' <<< "$config")
+
+            echo "Building component: $component"
+            echo "Image: $image_ref"
+
+            docker build \
+              --pull \
+              --file "$dockerfile" \
+              --tag "$image_ref" \
+              "${build_args[@]}" \
+              "$context"
 
             docker save --output "$archive" "$image_ref"
 
             printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
-              "$component" "$image_ref" "$container_port" "$health_path" \
-              "$domain" "$env_file" "$tls_cert" "$tls_key" >> "$MANIFEST"
+              "$component" \
+              "$image_ref" \
+              "$container_port" \
+              "$health_path" \
+              "$domain" \
+              "$env_file" \
+              "$tls_cert" \
+              "$tls_key" >> "$MANIFEST"
+
+            component_index=$((component_index + 1))
+
           done
 
-          ssh "${SSH_OPTS[@]}" "$PROD_USER@$PROD_HOST" "mkdir -p '$REMOTE_DIR'"
-          # If transfer, scanning or pushing fails, remove the unapproved archives.
+          # Reject unused component configuration.
+          for configured_component in $(jq -r 'keys[]' <<< "$COMPONENT_CONFIG"); do
+            [[ -n "${SEEN_COMPONENTS[$configured_component]+x}" ]] ||
+              { echo "Unused component configuration: $configured_component"; exit 1; }
+          done
+
+          # Transfer image archives and deployment manifest.
+          ssh "${SSH_OPTS[@]}" "$PROD_USER@$PROD_HOST" \
+            "mkdir -p '$REMOTE_DIR'"
+
           cleanup_remote_on_failure() {
             status=$?
             if (( status != 0 )); then
-              ssh "${SSH_OPTS[@]}" "$PROD_USER@$PROD_HOST" "rm -rf '$REMOTE_DIR'" || true
+              ssh "${SSH_OPTS[@]}" "$PROD_USER@$PROD_HOST" \
+                "rm -rf '$REMOTE_DIR'" || true
             fi
             exit "$status"
           }
+
           trap cleanup_remote_on_failure EXIT
 
-          scp "${SSH_OPTS[@]}" "$IMAGE_DIR"/*.tar "$MANIFEST" \
+          scp "${SSH_OPTS[@]}" \
+            "$IMAGE_DIR"/*.tar \
+            "$MANIFEST" \
             "$PROD_USER@$PROD_HOST:$REMOTE_DIR/"
 
-          curl -fsSLo "$GITHUB_WORKSPACE/.bin/trivy.tar.gz" \
+          # Install Trivy and verify its checksum.
+          curl -fsSLo "$BIN_DIR/trivy.tar.gz" \
             "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          curl -fsSLo "$GITHUB_WORKSPACE/.bin/trivy_checksums.txt" \
-            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
-          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz$" \
-            "$GITHUB_WORKSPACE/.bin/trivy_checksums.txt" |
-            (cd "$GITHUB_WORKSPACE/.bin" && sha256sum -c -)
-          tar -xzf "$GITHUB_WORKSPACE/.bin/trivy.tar.gz" -C "$GITHUB_WORKSPACE/.bin" trivy
-          TRIVY="$GITHUB_WORKSPACE/.bin/trivy"
 
+          curl -fsSLo "$BIN_DIR/trivy_checksums.txt" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz$" \
+            "$BIN_DIR/trivy_checksums.txt" |
+            (cd "$BIN_DIR" && sha256sum -c -)
+
+          tar -xzf "$BIN_DIR/trivy.tar.gz" \
+            -C "$BIN_DIR" trivy
+
+          TRIVY="$BIN_DIR/trivy"
+
+          # Scan every built image.
           for archive in "$IMAGE_DIR"/*.tar; do
+
             echo "Scanning $(basename "$archive")"
-            "$TRIVY" image --input "$archive" \
+
+            "$TRIVY" image \
+              --input "$archive" \
               --scanners "$TRIVY_SCANNERS" \
               --severity "$TRIVY_SEVERITY" \
               --exit-code 1 \
               --no-progress
+
           done
 
+          # Push only successfully scanned images.
           while IFS='|' read -r component image_ref _; do
             [[ -n "$component" ]] || continue
+
+            echo "Pushing $image_ref"
+
             docker push "$image_ref"
+
           done < "$MANIFEST"
 
           trap - EXIT
-          echo "Build, transfer, scan and registry push completed."
+
+          echo "Build, scan, transfer and registry push completed."
+
+      - name: Docker logout
+        if: always()
+        run: docker logout || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf \
+            "$GITHUB_WORKSPACE/.ci-images" \
+            "$GITHUB_WORKSPACE/.bin" \
+            "$GITHUB_WORKSPACE/deployment.manifest" \
+            "$RUNNER_TEMP/prod_ssh_key" \
+            "$RUNNER_TEMP/prod_known_hosts"

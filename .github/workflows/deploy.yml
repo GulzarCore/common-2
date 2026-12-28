@@ -1,81 +1,167 @@
+
 name: Node pipeline - deploy
 
 on:
   workflow_call:
+    inputs:
+      APP_NAME:
+        description: Application name used for deployment
+        type: string
+        required: true
+
+      DEPLOY_PORT_BASE:
+        description: First host port reserved for blue-green deployment
+        type: string
+        required: true
+
+      PROD_DEPLOY_PATH:
+        description: Deployment directory on the production server
+        type: string
+        required: false
+        default: /opt/deployments
+
+      HEALTHCHECK_RETRIES:
+        description: Number of health-check attempts
+        type: number
+        required: false
+        default: 12
+
+      HEALTHCHECK_INTERVAL:
+        description: Seconds between health-check attempts
+        type: number
+        required: false
+        default: 5
+
+      HEALTHCHECK_TIMEOUT:
+        description: Maximum seconds per health-check request
+        type: number
+        required: false
+        default: 5
+
+    secrets:
+      PROD_HOST:
+        required: true
+      PROD_USER:
+        required: true
+      PROD_SSH_PRIVATE_KEY:
+        required: true
+      PROD_KNOWN_HOSTS:
+        required: true
 
 jobs:
   deploy-production:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     environment: production
+
     permissions:
       contents: read
+
     env:
-      COMPONENTS: ${{ vars.COMPONENTS }}
-      APP_NAME: ${{ vars.APP_NAME }}
-      PROD_HOST: ${{ vars.PROD_HOST }}
-      PROD_USER: ${{ vars.PROD_USER }}
+      APP_NAME: ${{ inputs.APP_NAME }}
+      DEPLOY_PORT_BASE: ${{ inputs.DEPLOY_PORT_BASE }}
+      PROD_DEPLOY_PATH: ${{ inputs.PROD_DEPLOY_PATH }}
+      PROD_HOST: ${{ secrets.PROD_HOST }}
+      PROD_USER: ${{ secrets.PROD_USER }}
       PROD_SSH_PRIVATE_KEY_CONTENT: ${{ secrets.PROD_SSH_PRIVATE_KEY }}
       PROD_KNOWN_HOSTS_CONTENT: ${{ secrets.PROD_KNOWN_HOSTS }}
-      DEPLOY_PORT_BASE: ${{ vars.DEPLOY_PORT_BASE }}
-      PROD_DEPLOY_PATH: ${{ vars.PROD_DEPLOY_PATH }}
-      HEALTHCHECK_RETRIES: "12"
-      HEALTHCHECK_INTERVAL: "5"
-      HEALTHCHECK_TIMEOUT: "5"
+      HEALTHCHECK_RETRIES: ${{ inputs.HEALTHCHECK_RETRIES }}
+      HEALTHCHECK_INTERVAL: ${{ inputs.HEALTHCHECK_INTERVAL }}
+      HEALTHCHECK_TIMEOUT: ${{ inputs.HEALTHCHECK_TIMEOUT }}
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+
       - name: Deploy production
         shell: bash
         run: |
           set -Eeuo pipefail
+
           export PROD_SSH_PRIVATE_KEY="$RUNNER_TEMP/prod_ssh_key"
           export PROD_KNOWN_HOSTS="$RUNNER_TEMP/prod_known_hosts"
+
           printf '%s' "$PROD_SSH_PRIVATE_KEY_CONTENT" > "$PROD_SSH_PRIVATE_KEY"
           printf '%s\n' "$PROD_KNOWN_HOSTS_CONTENT" > "$PROD_KNOWN_HOSTS"
+
           chmod 600 "$PROD_SSH_PRIVATE_KEY" "$PROD_KNOWN_HOSTS"
 
-          : "${COMPONENTS:?Set COMPONENTS}"
-          : "${PROD_HOST:?Set PROD_HOST}"
-          : "${PROD_USER:?Set PROD_USER}"
-          : "${PROD_SSH_PRIVATE_KEY_CONTENT:?Set PROD_SSH_PRIVATE_KEY_CONTENT secret}"
-          : "${PROD_KNOWN_HOSTS_CONTENT:?Set PROD_KNOWN_HOSTS_CONTENT secret}"
+          : "${APP_NAME:?Set APP_NAME}"
+          : "${PROD_HOST:?Set PROD_HOST secret}"
+          : "${PROD_USER:?Set PROD_USER secret}"
+          : "${PROD_SSH_PRIVATE_KEY_CONTENT:?Set PROD_SSH_PRIVATE_KEY secret}"
+          : "${PROD_KNOWN_HOSTS_CONTENT:?Set PROD_KNOWN_HOSTS secret}"
           : "${DEPLOY_PORT_BASE:?Set DEPLOY_PORT_BASE}"
 
-          APP_NAME="${APP_NAME:-$REPO_SLUG}"
           PROD_DEPLOY_PATH="${PROD_DEPLOY_PATH:-/opt/deployments}"
 
-          [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "Invalid APP_NAME"; exit 1; }
-          [[ "$PROD_DEPLOY_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "Invalid PROD_DEPLOY_PATH"; exit 1; }
-          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "Invalid commit SHA"; exit 1; }
-          [[ "$PROD_HOST" =~ ^[A-Za-z0-9.-]+$ && "$PROD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || {
-            echo "Invalid PROD_HOST or PROD_USER"; exit 1;
-          }
-          [[ "$DEPLOY_PORT_BASE" =~ ^[0-9]+$ ]] || { echo "DEPLOY_PORT_BASE must be numeric"; exit 1; }
-          (( DEPLOY_PORT_BASE >= 1024 && DEPLOY_PORT_BASE <= 64000 && DEPLOY_PORT_BASE % 2 == 0 )) || {
-            echo "DEPLOY_PORT_BASE must be even and between 1024 and 64000"; exit 1;
-          }
-          [[ "$HEALTHCHECK_RETRIES" =~ ^[0-9]+$ && "$HEALTHCHECK_INTERVAL" =~ ^[0-9]+$ && "$HEALTHCHECK_TIMEOUT" =~ ^[0-9]+$ ]] || {
-            echo "Health-check settings must be numeric"; exit 1;
-          }
-          (( HEALTHCHECK_RETRIES > 0 && HEALTHCHECK_INTERVAL > 0 && HEALTHCHECK_TIMEOUT > 0 )) || {
-            echo "Health-check settings must be greater than zero"; exit 1;
-          }
-          [[ -f "$PROD_SSH_PRIVATE_KEY" && -f "$PROD_KNOWN_HOSTS" ]] || {
-            echo "SSH key and known_hosts must be GitLab FILE variables"; exit 1;
+          [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
+            echo "Invalid APP_NAME"
+            exit 1
           }
 
-          chmod 600 "$PROD_SSH_PRIVATE_KEY"
-          SSH_OPTS=(-i "$PROD_SSH_PRIVATE_KEY"
-                    -o IdentitiesOnly=yes
-                    -o BatchMode=yes
-                    -o StrictHostKeyChecking=yes
-                    -o "UserKnownHostsFile=$PROD_KNOWN_HOSTS")
+          [[ "$PROD_DEPLOY_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] || {
+            echo "Invalid PROD_DEPLOY_PATH"
+            exit 1
+          }
+
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]] || {
+            echo "Invalid commit SHA"
+            exit 1
+          }
+
+          [[ "$PROD_HOST" =~ ^[A-Za-z0-9.-]+$ && "$PROD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || {
+            echo "Invalid PROD_HOST or PROD_USER"
+            exit 1
+          }
+
+          [[ "$DEPLOY_PORT_BASE" =~ ^[0-9]+$ ]] || {
+            echo "DEPLOY_PORT_BASE must be numeric"
+            exit 1
+          }
+
+          (( DEPLOY_PORT_BASE >= 1024 && DEPLOY_PORT_BASE <= 64000 && DEPLOY_PORT_BASE % 2 == 0 )) || {
+            echo "DEPLOY_PORT_BASE must be even and between 1024 and 64000"
+            exit 1
+          }
+
+          [[ "$HEALTHCHECK_RETRIES" =~ ^[0-9]+$ &&
+             "$HEALTHCHECK_INTERVAL" =~ ^[0-9]+$ &&
+             "$HEALTHCHECK_TIMEOUT" =~ ^[0-9]+$ ]] || {
+            echo "Health-check settings must be numeric"
+            exit 1
+          }
+
+          (( HEALTHCHECK_RETRIES > 0 &&
+             HEALTHCHECK_INTERVAL > 0 &&
+             HEALTHCHECK_TIMEOUT > 0 )) || {
+            echo "Health-check settings must be greater than zero"
+            exit 1
+          }
+
+          [[ -s "$PROD_SSH_PRIVATE_KEY" && -s "$PROD_KNOWN_HOSTS" ]] || {
+            echo "SSH private key or known_hosts file is empty"
+            exit 1
+          }
+
+          SSH_OPTS=(
+            -i "$PROD_SSH_PRIVATE_KEY"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PROD_KNOWN_HOSTS"
+          )
+
           DEST="$PROD_USER@$PROD_HOST"
 
           printf -v REMOTE_COMMAND 'sudo -n bash -s -- %q %q %q %q %q %q %q' \
-            "$APP_NAME" "$PROD_DEPLOY_PATH" "$GITHUB_SHA" \
-            "$DEPLOY_PORT_BASE" "$HEALTHCHECK_RETRIES" \
-            "$HEALTHCHECK_INTERVAL" "$HEALTHCHECK_TIMEOUT"
+            "$APP_NAME" \
+            "$PROD_DEPLOY_PATH" \
+            "$GITHUB_SHA" \
+            "$DEPLOY_PORT_BASE" \
+            "$HEALTHCHECK_RETRIES" \
+            "$HEALTHCHECK_INTERVAL" \
+            "$HEALTHCHECK_TIMEOUT"
 
           ssh "${SSH_OPTS[@]}" "$DEST" "$REMOTE_COMMAND" <<'REMOTE'
           set -Eeuo pipefail
@@ -92,6 +178,7 @@ jobs:
           APP_ROOT="$ROOT/apps/$APP_NAME"
           STATE_DIR="$APP_ROOT/state"
           COMPOSE_ROOT="$APP_ROOT/compose"
+
           STAGED_COMPONENTS=()
           DOMAINS=()
           HEALTH_PATHS=()
@@ -100,6 +187,7 @@ jobs:
           CURRENT_COMPOSE_FILE=""
           TRAFFIC_SWITCH_STARTED=0
           DEPLOY_COMMITTED=0
+
           CANDIDATE_SLOTS=()
           CANDIDATE_PORTS=()
           COMPOSE_PROJECTS=()
@@ -115,19 +203,25 @@ jobs:
 
           cleanup_candidates() {
             local i
+
             if [[ -n "$CURRENT_COMPOSE_PROJECT" && -n "$CURRENT_COMPOSE_FILE" ]]; then
-              docker compose --project-name "$CURRENT_COMPOSE_PROJECT" \
+              docker compose \
+                --project-name "$CURRENT_COMPOSE_PROJECT" \
                 --file "$CURRENT_COMPOSE_FILE" down >/dev/null 2>&1 || true
             fi
+
             for ((i=0; i<${#STAGED_COMPONENTS[@]}; i++)); do
-              docker compose --project-name "${COMPOSE_PROJECTS[$i]}" \
+              docker compose \
+                --project-name "${COMPOSE_PROJECTS[$i]}" \
                 --file "${COMPOSE_FILES[$i]}" down >/dev/null 2>&1 || true
+
               rm -f "${NGINX_TEMPS[$i]}" || true
             done
           }
 
           restore_nginx_and_state() {
             local i
+
             for ((i=0; i<${#STAGED_COMPONENTS[@]}; i++)); do
               if [[ "${HAD_NGINX_CONFIG[$i]}" == "yes" ]]; then
                 if [[ -f "${NGINX_BACKUPS[$i]}" ]]; then
@@ -136,6 +230,7 @@ jobs:
               else
                 rm -f "${NGINX_FILES[$i]}" || true
               fi
+
               if [[ "${HAD_STATE[$i]}" == "yes" ]]; then
                 printf '%s\n' "${OLD_STATE_VALUES[$i]}" > "${STATE_FILES[$i]}.restore" || true
                 mv "${STATE_FILES[$i]}.restore" "${STATE_FILES[$i]}" || true
@@ -143,18 +238,22 @@ jobs:
                 rm -f "${STATE_FILES[$i]}" || true
               fi
             done
+
             nginx -t && systemctl reload nginx || true
           }
 
           on_exit() {
             status=$?
+
             if (( status != 0 )) && [[ "$DEPLOY_COMMITTED" != "1" ]]; then
               if [[ "$TRAFFIC_SWITCH_STARTED" == "1" ]]; then
                 restore_nginx_and_state || true
               fi
+
               cleanup_candidates || true
             fi
           }
+
           trap on_exit EXIT
 
           fail_deployment() {
@@ -167,59 +266,106 @@ jobs:
           command -v nginx >/dev/null
           command -v curl >/dev/null
           command -v systemctl >/dev/null
+
           [[ -f "$INCOMING/deployment.manifest" ]] || {
-            echo "Deployment manifest missing: $INCOMING/deployment.manifest"; exit 1;
+            echo "Deployment manifest missing: $INCOMING/deployment.manifest"
+            exit 1
           }
+
           nginx -t
           mkdir -p "$STATE_DIR" "$COMPOSE_ROOT"
 
-          # Phase 1: load, start and health-check every candidate without changing traffic.
+          # Phase 1: start and health-check every candidate without changing traffic.
+
           component_index=0
+
           while IFS='|' read -r component image_ref container_port health_path domain env_file tls_cert tls_key; do
             [[ -n "$component" ]] || continue
-            [[ "$component" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "Invalid component in manifest"; exit 1; }
-            [[ "$container_port" =~ ^[0-9]+$ ]] || { echo "Invalid container port"; exit 1; }
-            (( container_port >= 1 && container_port <= 65535 )) || exit 1
-            health_path_re='^/[A-Za-z0-9._~/%?=&-]*$'
-            [[ "$health_path" == /* && "$health_path" =~ $health_path_re ]] || {
-              echo "Invalid health-check path"; exit 1;
+
+            [[ "$component" =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
+              echo "Invalid component in manifest"
+              exit 1
             }
-            [[ "$domain" =~ ^[A-Za-z0-9*.-]+$ ]] || { echo "Invalid domain"; exit 1; }
+
+            [[ "$container_port" =~ ^[0-9]+$ ]] || {
+              echo "Invalid container port"
+              exit 1
+            }
+
+            (( container_port >= 1 && container_port <= 65535 )) || exit 1
+
+            health_path_re='^/[A-Za-z0-9._~/%?=&-]*$'
+
+            [[ "$health_path" == /* && "$health_path" =~ $health_path_re ]] || {
+              echo "Invalid health-check path"
+              exit 1
+            }
+
+            [[ "$domain" =~ ^[A-Za-z0-9*.-]+$ ]] || {
+              echo "Invalid domain"
+              exit 1
+            }
+
             if [[ -n "$tls_cert" || -n "$tls_key" ]]; then
-              [[ -n "$tls_cert" && -n "$tls_key" ]] || { echo "Incomplete TLS settings"; exit 1; }
-              [[ "$tls_cert" =~ ^/[A-Za-z0-9_./-]+$ && "$tls_key" =~ ^/[A-Za-z0-9_./-]+$ ]] || {
-                echo "Invalid TLS paths"; exit 1;
+              [[ -n "$tls_cert" && -n "$tls_key" ]] || {
+                echo "Incomplete TLS settings"
+                exit 1
               }
-              [[ -r "$tls_cert" && -r "$tls_key" ]] || { echo "TLS files are not readable"; exit 1; }
+
+              [[ "$tls_cert" =~ ^/[A-Za-z0-9_./-]+$ &&
+                 "$tls_key" =~ ^/[A-Za-z0-9_./-]+$ ]] || {
+                echo "Invalid TLS paths"
+                exit 1
+              }
+
+              [[ -r "$tls_cert" && -r "$tls_key" ]] || {
+                echo "TLS files are not readable"
+                exit 1
+              }
             fi
 
             archive="$INCOMING/$component.tar"
-            [[ -s "$archive" ]] || { echo "Image archive missing: $archive"; exit 1; }
+
+            [[ -s "$archive" ]] || {
+              echo "Image archive missing: $archive"
+              exit 1
+            }
+
             docker load --input "$archive"
             docker image inspect "$image_ref" >/dev/null
 
             state_file="$STATE_DIR/$component.active"
             active_slot="none"
+
             if [[ -f "$state_file" ]]; then
               active_slot="$(cat "$state_file")"
+
               [[ "$active_slot" == "blue" || "$active_slot" == "green" ]] || {
-                echo "Invalid active-slot state for $component"; exit 1;
+                echo "Invalid active-slot state for $component"
+                exit 1
               }
             fi
 
             if [[ "$active_slot" == "blue" ]]; then
-              candidate_slot="green"; slot_offset=1
+              candidate_slot="green"
+              slot_offset=1
             else
-              candidate_slot="blue"; slot_offset=0
+              candidate_slot="blue"
+              slot_offset=0
             fi
 
             host_port=$((PORT_BASE + component_index * 2 + slot_offset))
-            (( host_port <= 65535 )) || { echo "Calculated host port exceeds 65535"; exit 1; }
+
+            (( host_port <= 65535 )) || {
+              echo "Calculated host port exceeds 65535"
+              exit 1
+            }
 
             container_name="${APP_NAME}-${component}-${candidate_slot}"
             compose_project="${APP_NAME}-${component}-${candidate_slot}"
             compose_dir="$COMPOSE_ROOT/$component-$candidate_slot"
             compose_file="$compose_dir/compose.yml"
+
             mkdir -p "$compose_dir"
 
             cat > "$compose_file" <<COMPOSE
@@ -240,25 +386,35 @@ jobs:
 
             if [[ -n "$env_file" ]]; then
               [[ "$env_file" =~ ^/[A-Za-z0-9_./-]+$ && -r "$env_file" ]] || {
-                echo "Runtime env file is missing or invalid: $env_file"; exit 1;
+                echo "Runtime env file is missing or invalid: $env_file"
+                exit 1
               }
+
               printf '    env_file:\n      - "%s"\n' "$env_file" >> "$compose_file"
             fi
 
             CURRENT_COMPOSE_PROJECT="$compose_project"
             CURRENT_COMPOSE_FILE="$compose_file"
-            docker compose --project-name "$compose_project" --file "$compose_file" up -d --force-recreate
+
+            docker compose \
+              --project-name "$compose_project" \
+              --file "$compose_file" \
+              up -d --force-recreate
 
             healthy=false
+
             for ((attempt=1; attempt<=RETRIES; attempt++)); do
               running="$(docker inspect --format '{{.State.Running}}' "$container_name" 2>/dev/null || true)"
+
               if [[ "$running" == "true" ]] &&
                  curl --silent --show-error --fail \
-                   --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT" \
+                   --connect-timeout "$TIMEOUT" \
+                   --max-time "$TIMEOUT" \
                    "http://127.0.0.1:${host_port}${health_path}" >/dev/null; then
                 healthy=true
                 break
               fi
+
               sleep "$INTERVAL"
             done
 
@@ -270,9 +426,11 @@ jobs:
             safe_component="${component//-/_}"
             safe_app="${APP_NAME//-/_}"
             upstream="${safe_app}_${safe_component}_upstream"
+
             nginx_file="/etc/nginx/conf.d/${APP_NAME}-${component}.conf"
             nginx_tmp="${nginx_file}.new"
             nginx_backup="${nginx_file}.previous"
+
             had_nginx="no"
             [[ -f "$nginx_file" ]] && had_nginx="yes"
 
@@ -282,16 +440,19 @@ jobs:
               server 127.0.0.1:${host_port};
               keepalive 32;
           }
+
           server {
               listen 80;
               server_name ${domain};
               return 301 https://\$host\$request_uri;
           }
+
           server {
               listen 443 ssl;
               server_name ${domain};
               ssl_certificate ${tls_cert};
               ssl_certificate_key ${tls_key};
+
               location / {
                   proxy_pass http://${upstream};
                   proxy_http_version 1.1;
@@ -308,9 +469,11 @@ jobs:
               server 127.0.0.1:${host_port};
               keepalive 32;
           }
+
           server {
               listen 80;
               server_name ${domain};
+
               location / {
                   proxy_pass http://${upstream};
                   proxy_http_version 1.1;
@@ -337,6 +500,7 @@ jobs:
             STATE_FILES+=("$state_file")
             OLD_SLOTS+=("$active_slot")
             HAD_NGINX_CONFIG+=("$had_nginx")
+
             if [[ -f "$state_file" ]]; then
               HAD_STATE+=("yes")
               OLD_STATE_VALUES+=("$active_slot")
@@ -348,15 +512,22 @@ jobs:
             if [[ "$had_nginx" == "yes" ]]; then
               cp -p "$nginx_file" "$nginx_backup"
             fi
+
             CURRENT_COMPOSE_PROJECT=""
             CURRENT_COMPOSE_FILE=""
             component_index=$((component_index + 1))
+
           done < "$INCOMING/deployment.manifest"
 
-          ((${#STAGED_COMPONENTS[@]} > 0)) || { echo "No components in manifest"; exit 1; }
+          ((${#STAGED_COMPONENTS[@]} > 0)) || {
+            echo "No components in manifest"
+            exit 1
+          }
 
           # Phase 2: switch all Nginx configs as one deployment transaction.
+
           TRAFFIC_SWITCH_STARTED=1
+
           for ((i=0; i<${#STAGED_COMPONENTS[@]}; i++)); do
             mv "${NGINX_TEMPS[$i]}" "${NGINX_FILES[$i]}" || fail_deployment
           done
@@ -365,7 +536,8 @@ jobs:
             fail_deployment
           fi
 
-          # Verify the switched route through local Nginx, not only the candidate port.
+          # Verify the switched routes through local Nginx.
+
           for ((i=0; i<${#STAGED_COMPONENTS[@]}; i++)); do
             domain="${DOMAINS[$i]}"
             health_path="${HEALTH_PATHS[$i]}"
@@ -376,7 +548,8 @@ jobs:
               if [[ -n "$tls_cert" ]]; then
                 if curl --silent --show-error --fail --insecure \
                   --resolve "$domain:443:127.0.0.1" \
-                  --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT" \
+                  --connect-timeout "$TIMEOUT" \
+                  --max-time "$TIMEOUT" \
                   "https://${domain}${health_path}" >/dev/null; then
                   routed=true
                   break
@@ -384,12 +557,14 @@ jobs:
               else
                 if curl --silent --show-error --fail \
                   --resolve "$domain:80:127.0.0.1" \
-                  --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT" \
+                  --connect-timeout "$TIMEOUT" \
+                  --max-time "$TIMEOUT" \
                   "http://${domain}${health_path}" >/dev/null; then
                   routed=true
                   break
                 fi
               fi
+
               sleep "$INTERVAL"
             done
 
@@ -399,9 +574,11 @@ jobs:
             }
           done
 
-          # Persist all active-slot state only after Nginx accepted and served every route.
+          # Persist active-slot state only after every route is healthy.
+
           for ((i=0; i<${#STAGED_COMPONENTS[@]}; i++)); do
             state_tmp="${STATE_FILES[$i]}.new"
+
             if ! printf '%s\n' "${CANDIDATE_SLOTS[$i]}" > "$state_tmp" ||
                ! mv "$state_tmp" "${STATE_FILES[$i]}"; then
               fail_deployment
@@ -409,11 +586,14 @@ jobs:
           done
 
           DEPLOY_COMMITTED=1
+
           for ((i=0; i<${#STAGED_COMPONENTS[@]}; i++)); do
             rm -f "${NGINX_BACKUPS[$i]}" "${NGINX_TEMPS[$i]}"
+
             echo "${STAGED_COMPONENTS[$i]} active in ${CANDIDATE_SLOTS[$i]} on port ${CANDIDATE_PORTS[$i]}"
           done
 
           rm -rf "$INCOMING" || true
+
           echo "Deployment successful. Previous production slots remain available for rollback."
           REMOTE
